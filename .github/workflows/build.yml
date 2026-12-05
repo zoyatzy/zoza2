@@ -152,4 +152,3 @@ jobs:
           path: ${{ github.workspace }}/output/*.apk
           retention-days: 1
           if-no-files-found: error
-          
