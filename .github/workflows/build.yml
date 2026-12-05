@@ -1,0 +1,155 @@
+name: Build Flutter APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      zip_url:
+        description: "URL download ZIP project Flutter / Android (GitHub asset atau URL publik)"
+        required: true
+        type: string
+      tag:
+        description: "Tag build (dipakai untuk nama artifact)"
+        required: true
+        type: string
+      build_type:
+        description: "debug / release"
+        required: true
+        default: "release"
+        type: choice
+        options:
+          - release
+          - debug
+      only_analyze:
+        description: "Hanya jalankan analyze (true/false)"
+        required: false
+        default: "false"
+        type: choice
+        options:
+          - "false"
+          - "true"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      ZIP_URL: ${{ inputs.zip_url }}
+      TAG: ${{ inputs.tag }}
+      BUILD_TYPE: ${{ inputs.build_type }}
+      ONLY_ANALYZE: ${{ inputs.only_analyze }}
+      GH_TOKEN_SECRET: ${{ secrets.GH_TOKEN }}
+
+    steps:
+      - name: Download ZIP project
+        run: |
+          set -euo pipefail
+          echo "=== Download ZIP ==="
+          ARGS=(-fL --retry 3 --retry-delay 5 -o project.zip)
+          # Token hanya dikirim ke GitHub API, tidak pernah ke host lain
+          case "$ZIP_URL" in
+            https://api.github.com/*)
+              ARGS+=(-H "Authorization: Bearer ${GH_TOKEN_SECRET}" -H "Accept: application/octet-stream") ;;
+          esac
+          curl "${ARGS[@]}" "$ZIP_URL"
+          ls -lh project.zip
+          if ! unzip -tq project.zip >/dev/null 2>&1; then
+            echo "❌ File yang diunduh bukan ZIP valid. Awal isi file:"
+            head -c 300 project.zip | cat -v || true
+            exit 1
+          fi
+          echo "✅ ZIP valid"
+
+      - name: Extract ZIP and locate project
+        run: |
+          set -euo pipefail
+          rm -rf project_raw && mkdir project_raw
+          unzip -q project.zip -d project_raw
+          # Cari folder project: pubspec.yaml (Flutter) lebih dulu, lalu gradlew (Android native)
+          PUBSPEC="$(find project_raw -name pubspec.yaml -not -path '*/.*' -not -path '*/build/*' | head -n 1 || true)"
+          if [ -n "$PUBSPEC" ]; then
+            PROJECT_DIR="$(dirname "$PUBSPEC")"
+            echo "Tipe project: Flutter"
+          else
+            GRADLEW="$(find project_raw -name gradlew -not -path '*/.*' | head -n 1 || true)"
+            [ -n "$GRADLEW" ] || { echo "❌ Tidak ditemukan pubspec.yaml maupun gradlew"; exit 1; }
+            PROJECT_DIR="$(dirname "$GRADLEW")"
+            echo "Tipe project: Android (Gradle)"
+          fi
+          echo "PROJECT_DIR=$GITHUB_WORKSPACE/$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Folder project: $PROJECT_DIR"
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.41.9"
+          channel: stable
+          cache: true
+
+      - name: Pub get and analyze
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          echo "[RESULT_ANALYZE]"
+          if [ -f pubspec.yaml ]; then
+            flutter pub get
+            flutter analyze > "$RUNNER_TEMP/analyze.txt" 2>&1 || true
+            cat "$RUNNER_TEMP/analyze.txt"
+          else
+            echo "ℹ️ Bukan project Flutter, analyze dilewati."
+          fi
+          echo "[END_RESULT_ANALYZE]"
+
+      - name: Stop if analyze only
+        if: ${{ inputs.only_analyze == 'true' }}
+        run: |
+          echo "Mode analyze saja: build APK dilewati."
+          exit 1
+
+      - name: Build APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -euo pipefail
+          if [ -f pubspec.yaml ]; then
+            flutter doctor -v || true
+            echo "=== flutter build apk --${BUILD_TYPE} ==="
+            flutter build apk "--${BUILD_TYPE}" --target-platform android-arm64
+          else
+            chmod +x gradlew
+            if [ "$BUILD_TYPE" = "debug" ]; then ./gradlew assembleDebug; else ./gradlew assembleRelease; fi
+          fi
+
+      - name: Collect APK
+        id: meta
+        run: |
+          set -euo pipefail
+          # Ambil APK hasil build terbaru, abaikan APK test
+          APK="$(find "$PROJECT_DIR" -path '*/outputs/*' -name '*.apk' \
+                  -not -path '*androidTest*' -not -path '*/test/*' -printf '%T@ %p\n' \
+                  | sort -rn | head -n 1 | cut -d' ' -f2- || true)"
+          if [ -z "$APK" ]; then
+            echo "❌ Tidak ada file .apk yang dihasilkan. Periksa langkah Build APK di atas."
+            exit 1
+          fi
+          # Nama artifact hanya boleh huruf, angka, titik, strip, underscore
+          SAFE_TAG="$(printf '%s' "$TAG" | tr -c 'A-Za-z0-9._-' '_')"
+          mkdir -p "$GITHUB_WORKSPACE/output"
+          cp "$APK" "$GITHUB_WORKSPACE/output/app-${BUILD_TYPE}-${SAFE_TAG}.apk"
+          ls -lh "$GITHUB_WORKSPACE/output"
+          echo "artifact=flutter-${BUILD_TYPE}-${SAFE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.artifact }}
+          path: ${{ github.workspace }}/output/*.apk
+          retention-days: 1
+          if-no-files-found: error
+          
